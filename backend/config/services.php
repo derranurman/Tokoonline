@@ -28,14 +28,14 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Komerce Collaborator API
+    | Komerce Cost API (the new RajaOngkir)
     |--------------------------------------------------------------------------
     |
-    | Komerce acquired RajaOngkir in 2024 and now serves real-time shipping
-    | rates through its Collaborator API. New API keys issued from the
-    | Komerce dashboard authenticate against api[-sandbox].collaborator.komerce.id
-    | and the legacy rajaongkir.com endpoints will not register hits against
-    | the new keys' quota counter.
+    | Komerce acquired RajaOngkir in 2024. The cek-ongkir API now lives at
+    | `https://rajaongkir.komerce.id` and authenticates with the *legacy*
+    | `key:` header (NOT `x-api-key`, which is used by Komerce's separate
+    | Delivery/Komship product at collaborator.komerce.id — that one needs
+    | its own different api key).
     |
     | When `KOMERCE_ENABLED=true` and a key + origin id are present, the
     | `cost` lookup in RajaOngkirService delegates here for live pricing.
@@ -44,16 +44,16 @@ return [
     | to spend quota on it).
     |
     | `origin_destination_id` is your store's Komerce destination id —
-    | discover it once via the /shipping/search-destination admin endpoint
-    | (or look up your kelurahan in the Komerce dashboard) and paste the
-    | numeric id here. Without this, KomerceShippingService.enabled()
-    | returns false and the legacy/mock fallback kicks in.
+    | discover it once via the /api/admin/shipping/search-destination
+    | admin endpoint (or look up your kelurahan in the Komerce dashboard)
+    | and paste the numeric id here. Without it KomerceShippingService
+    | falls back to mock pricing.
     |
     */
     'komerce' => [
         'enabled'               => filter_var(env('KOMERCE_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'api_key'               => env('KOMERCE_API_KEY'),
-        'base_url'              => env('KOMERCE_BASE_URL', 'https://api-sandbox.collaborator.komerce.id'),
+        'base_url'              => env('KOMERCE_BASE_URL', 'https://rajaongkir.komerce.id'),
         'origin_destination_id' => env('KOMERCE_ORIGIN_DESTINATION_ID'),
     ],
 ];

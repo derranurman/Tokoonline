@@ -7,19 +7,26 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Thin wrapper for Komerce Collaborator API (the new "RajaOngkir").
+ * Thin wrapper for the new RajaOngkir-Komerce Cost API.
+ *
+ * After Komerce acquired RajaOngkir, the Cost API (cek ongkir) lives at
+ * `https://rajaongkir.komerce.id` and authenticates with the *legacy*
+ * `key:` header — NOT the `x-api-key` used by Komerce's separate
+ * Delivery/Komship product (which lives at collaborator.komerce.id and
+ * needs its own different api key). Mixing the two domains/headers
+ * produces 401 "Invalid API key or key not found" even with a valid
+ * Cost API key, which is the most common configuration pitfall here.
  *
  * Why this exists separately from RajaOngkirService:
- *   The legacy RajaOngkir API (api.rajaongkir.com/starter) and the new
- *   Komerce Collaborator API (api[-sandbox].collaborator.komerce.id) have
- *   fundamentally different shapes:
- *     - Legacy is hierarchical (province → city → subdistrict, 3 IDs).
- *     - Komerce is flat: a single destination_id encodes the full address
- *       including kelurahan + zip. There is no separate province/city/
- *       subdistrict resource.
- *   Mixing both behind one class made the orchestrator unreadable, so we
- *   keep RajaOngkirService for the hierarchical lookups (served from the
- *   curated mock dataset) and isolate the live cost calculation here.
+ *   The Komerce Cost API is "flat": a single destination_id encodes the
+ *   full address (province + city + kecamatan + kelurahan + zip), so a
+ *   /destination/domestic-destination?search=… autocomplete is the
+ *   primary lookup. RajaOngkirService still owns the cascading
+ *   province → city → kecamatan dropdowns that the storefront's address
+ *   form expects (served from a curated mock dataset because Indonesian
+ *   admin geography is essentially static and doesn't need to spend
+ *   Komerce quota on it). This service only handles destination
+ *   resolution + the live cost calculation.
  *
  * Lifecycle inside a checkout request:
  *   1. RajaOngkirService::cost() is called with a mock city_id /
@@ -49,8 +56,8 @@ class KomerceShippingService
     protected const HTTP_TIMEOUT         = 8;
 
     /** Bump these when changing parsing/normalization so old cache entries don't poison new code. */
-    protected const CACHE_VER_DESTINATION = 'v1';
-    protected const CACHE_VER_COST        = 'v1';
+    protected const CACHE_VER_DESTINATION = 'v2';
+    protected const CACHE_VER_COST        = 'v2';
 
     /**
      * Map our internal courier codes (used by the frontend & legacy
@@ -116,8 +123,8 @@ class KomerceShippingService
         try {
             $res = Http::connectTimeout(self::HTTP_CONNECT_TIMEOUT)
                 ->timeout(self::HTTP_TIMEOUT)
-                ->withHeaders(['x-api-key' => $this->apiKey])
-                ->get(rtrim($this->baseUrl, '/').'/tariff/api/v1/destination/domestic-destination', [
+                ->withHeaders(['key' => $this->apiKey])
+                ->get(rtrim($this->baseUrl, '/').'/api/v1/destination/domestic-destination', [
                     'search' => $query,
                     'limit'  => max(1, min($limit, 50)),
                     'offset' => 0,
@@ -269,16 +276,17 @@ class KomerceShippingService
             $courierKomerce
         );
 
-        return Cache::remember($cacheKey, now()->addHours(6), function () use ($originId, $destinationId, $weight, $courierKomerce) {
+        return Cache::remember($cacheKey, now()->addHours(6), function () use ($originId, $destinationId, $weight, $courierKomerce, $courier) {
             try {
-                // Komerce's calculate endpoint expects form-encoded body
-                // with these field names (origin/destination = destination_id,
-                // courier = colon-separated, price = "lowest"|"highest" sort).
+                // The Cost API expects form-encoded body with these field
+                // names. `price=lowest` sorts services from cheapest first
+                // — purely cosmetic (we sort again on the frontend) but
+                // matches the example in Komerce's docs.
                 $res = Http::connectTimeout(self::HTTP_CONNECT_TIMEOUT)
                     ->timeout(self::HTTP_TIMEOUT)
                     ->asForm()
-                    ->withHeaders(['x-api-key' => $this->apiKey])
-                    ->post(rtrim($this->baseUrl, '/').'/tariff/api/v1/calculate/domestic-cost', [
+                    ->withHeaders(['key' => $this->apiKey])
+                    ->post(rtrim($this->baseUrl, '/').'/api/v1/calculate/domestic-cost', [
                         'origin'      => (string) $originId,
                         'destination' => (string) $destinationId,
                         'weight'      => (string) $weight,
@@ -308,16 +316,27 @@ class KomerceShippingService
     }
 
     /**
-     * Komerce returns three categories: calculate_reguler, calculate_cargo,
-     * calculate_instant — all share the same row shape but only the first
-     * is universally available. We flatten all three into the legacy
-     * RajaOngkir shape ({courier, service, description, cost, etd}).
+     * The Cost API returns a flat array of services already filtered to
+     * the courier we requested:
+     *   [
+     *     {"name":"Jalur Nugraha Ekakurir (JNE)","code":"jne",
+     *      "service":"REG","description":"Layanan Reguler",
+     *      "cost":12000,"etd":"2-3 day"},
+     *     ...
+     *   ]
      *
-     * - `service` is set to the upstream `service_name` (REG, YES, OKE, ...)
-     * - `description` is set to `service_name` repeated when no human label
-     *   is given by the API; the frontend already falls back gracefully.
-     * - `cost` uses `grandtotal` rather than `shipping_cost_net` so any
-     *   service fees Komerce charges are visible to the customer.
+     * We reshape into the legacy {courier, service, description, cost, etd}
+     * tuple the storefront already consumes — same keys, same types, so
+     * no frontend changes are needed:
+     *
+     * - `courier` is forced to the legacy lowercase code (jne/jnt/pos/tiki)
+     *   regardless of the upstream casing, so the frontend's
+     *   COURIER_CODES filter keeps working even if Komerce starts
+     *   returning "JNE" or "Jne".
+     * - We *intentionally* keep all rows (CTC, CTCYES, JTR, etc.) and
+     *   leave service-tier filtering to the UI; suppressing JNE Trucking
+     *   here would mean a customer with a heavy parcel never sees a
+     *   trucking option even when it's the only viable service.
      */
     protected function normalizeCostResponse(mixed $data, string $courierLegacyCode): array
     {
@@ -326,34 +345,25 @@ class KomerceShippingService
         }
 
         $out = [];
-        foreach (['calculate_reguler', 'calculate_cargo', 'calculate_instant'] as $bucket) {
-            $rows = $data[$bucket] ?? [];
-            if (! is_array($rows)) {
+        foreach ($data as $r) {
+            if (! is_array($r)) {
                 continue;
             }
-            foreach ($rows as $r) {
-                if (! is_array($r)) {
-                    continue;
-                }
-                $cost = (int) ($r['grandtotal'] ?? $r['shipping_cost_net'] ?? $r['shipping_cost'] ?? 0);
-                if ($cost <= 0) {
-                    continue;
-                }
-                $service = (string) ($r['service_name'] ?? '');
-                if ($service === '') {
-                    continue;
-                }
-                $out[] = [
-                    // Always emit the *legacy* code (jne/jnt/pos/tiki) so
-                    // the frontend's existing courier filter works without
-                    // changes, even if Komerce upstream returns "JNE" etc.
-                    'courier'     => $courierLegacyCode,
-                    'service'     => $service,
-                    'description' => trim((string) ($r['shipping_name'] ?? $service.' '.strtoupper($courierLegacyCode))),
-                    'cost'        => $cost,
-                    'etd'         => trim((string) ($r['etd'] ?? '')),
-                ];
+            $cost = (int) ($r['cost'] ?? 0);
+            if ($cost <= 0) {
+                continue;
             }
+            $service = trim((string) ($r['service'] ?? ''));
+            if ($service === '') {
+                continue;
+            }
+            $out[] = [
+                'courier'     => $courierLegacyCode,
+                'service'     => $service,
+                'description' => trim((string) ($r['description'] ?? $r['name'] ?? $service)),
+                'cost'        => $cost,
+                'etd'         => trim((string) ($r['etd'] ?? '')),
+            ];
         }
         return $out;
     }
